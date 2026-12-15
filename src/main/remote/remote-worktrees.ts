@@ -9,8 +9,8 @@
  *
  * What it does on the host, in order: check the folder is the top of a plain repository with a commit,
  * fetch the base branch (best effort, never prompting), pick the start point the way a local task does
- * (`origin/<base>` when the fetch landed it, else the local branch, else the remote one), clear a husk at the
- * path, and `git worktree add`. A branch the task already has is attached, not recreated. The branch is kept
+ * (`origin/<base>` when the fetch landed it, else the local branch, else the remote one), check which task
+ * owns the path, and run `git worktree add` for a free path. A branch the task already has is attached and kept
  * when the worktree is removed, as a local Done move keeps it.
  *
  * Not done on a host: the sparse checkout that leaves `.claude/commands/` out, the node_modules link, the
@@ -26,7 +26,7 @@ import { computeAutoBranchName, slugify } from '../../shared/utils/slugify';
 import { storedWorktreeChoice, taskUsesWorktree } from '../../shared/git/worktree-choice';
 import { isSafeBranchName } from '../git/push-command';
 import { taskWorktreeFolderFor, taskWorktreePathFor } from '../git/task-worktree-folder';
-import type { RemoteWorktreeBackend, RemoteWorktreeResolver, RemoteWorktreeTask } from '../git/remote-worktree';
+import type { RemoteWorktreeBackend, RemoteWorktreeResolver, RemoteWorktreeTask, WorktreeOwner } from '../git/remote-worktree';
 import type { EnsureWorktreeResult } from '../git/worktree-manager';
 import type { HostCommandRequest, HostCommandResult } from './protocol/messages';
 import { remoteHostReporter } from './remote-report';
@@ -39,14 +39,44 @@ const LINE_PREFIX = 'KG:';
 /** Prints a reason as one `KG:error:` line and stops, for the two scripts that change a worktree. */
 const FAIL_FUNCTION = `fail() { printf 'KG:error:%s\\n' "$(printf '%s' "$1" | tr '\\n\\r' '  ')"; exit 3; }`;
 
-/** Clears the path, a worktree git knows or a husk it does not, then drops git's stale record of it. */
-const CLEAR_WORKTREE = `if [ -e "$worktree" ]; then git worktree remove --force "$worktree" >/dev/null 2>&1 || rm -rf "$worktree"; fi
-git worktree prune >/dev/null 2>&1`;
+/**
+ * Serialize the check and its use across installations on the Linux host. Lock the repository's git
+ * directory itself so a killed helper leaves no lock file. A missing marker is only evidence of an
+ * older checkout if git can read this repository's linked worktree and the task's branch matches.
+ */
+const OWNERSHIP = `
+lock_repo() {
+  [ -n "$task" ] || fail "The task that owns $worktree is unknown."
+  admin=$(git rev-parse --absolute-git-dir 2>/dev/null) || fail "Git could not read $repo on this host."
+  exec 9<"$admin"
+  flock -w 45 9 || fail "Could not lock the worktrees of $repo on this host."
+}
+mark_task() {
+  marker=$(git -C "$worktree" rev-parse --git-path kangentic-task) || fail "Git could not locate the task marker for $worktree."
+  (set -C; printf '%s\\n' "$task" > "$marker") || fail "Could not mark $worktree for this task."
+}
+check_owner() {
+  [ ! -L "$worktree" ] && [ -f "$worktree/.git" ] &&
+    [ "$(git -C "$worktree" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$worktree" && pwd -P)" ] &&
+    [ "$(git -C "$worktree" rev-parse --git-common-dir 2>/dev/null)" -ef "$admin" ] ||
+    fail "$worktree is not a worktree git can read for $repo on this host."
+  marker=$(git -C "$worktree" rev-parse --git-path kangentic-task) || fail "Git could not locate the task marker for $worktree."
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] && owner=$(cat "$marker") && [ -n "$owner" ] || fail "Could not read the task marker for $worktree."
+    [ "$owner" = "$task" ]
+  else
+    current=$(git -C "$worktree" symbolic-ref -q HEAD 2>/dev/null)
+    [ -n "$branch" ] && [ "$current" = "refs/heads/$branch" ] || fail "The unmarked worktree $worktree is not on this task's branch. It was left alone."
+    mark_task
+  fi
+}
+`;
 
-/** Arguments are `repo worktree branch explicit candidates...`. Output is `KG:` lines, and a failure is `KG:error:`. */
+/** Arguments are repo, worktree, branch, task id, folder policy, explicit base flag and base candidates. */
 const CREATE_SCRIPT = `
 ${FAIL_FUNCTION}
-repo=$1; worktree=$2; branch=$3; explicit=$4; shift 4
+${OWNERSHIP}
+repo=$1; worktree=$2; branch=$3; task=$4; policy=$5; explicit=$6; shift 6
 first=$1
 cd "$repo" 2>/dev/null || fail "The folder $repo does not exist on this host."
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || { echo KG:skip:not-a-repo; exit 0; }
@@ -68,10 +98,23 @@ if [ -z "$start" ]; then
   [ "$explicit" = 1 ] && fail "The base branch $first does not exist in the repository on this host."
   start=HEAD; basename=$(git symbolic-ref --short -q HEAD 2>/dev/null)
 fi
+lock_repo
+if [ -e "$worktree" ] || [ -L "$worktree" ]; then
+  if check_owner; then
+    echo KG:kept
+    echo "KG:branch:$(git -C "$worktree" symbolic-ref --short -q HEAD 2>/dev/null)"
+    exit 0
+  fi
+  [ "$policy" = first ] || fail "The worktree $worktree belongs to another task. It was left alone."
+  preferred=$worktree; suffix=2
+  while [ -e "$worktree" ] || [ -L "$worktree" ]; do
+    worktree="$preferred-$suffix"; suffix=$((suffix + 1))
+  done
+fi
 branch_exists=0
 git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1 && branch_exists=1
 mkdir -p "\${worktree%/*}" || fail "Could not make the folder for $worktree on this host."
-${CLEAR_WORKTREE}
+git worktree prune >/dev/null 2>&1
 if [ "$branch_exists" = 1 ]; then
   out=$(git worktree add "$worktree" "$branch" 2>&1) || fail "$out"
   cut=0
@@ -79,33 +122,41 @@ else
   out=$(git worktree add -b "$branch" "$worktree" "$start" 2>&1) || fail "$out"
   cut=1
 fi
+mark_task
+echo "KG:folder:\${worktree##*/}"
 echo KG:created
 echo "KG:branch:$branch"
 if [ "$cut" = 1 ]; then echo "KG:base:$basename"; echo "KG:sha:$(git rev-parse "$branch" 2>/dev/null)"; fi
 `.trim();
 
-/** Arguments are `repo worktree`. Removes the worktree and git's record of it, and keeps the branch. */
-const REMOVE_SCRIPT = `
+/** Check ownership under the same lock as the read or removal. Only a confirmed mismatch is harmless. */
+const EXISTING_SCRIPT = `
 ${FAIL_FUNCTION}
-repo=$1; worktree=$2
+${OWNERSHIP}
+repo=$1; worktree=$2; branch=$3; task=$4; action=$5
 cd "$repo" 2>/dev/null || fail "The folder $repo does not exist on this host."
-${CLEAR_WORKTREE}
-[ ! -e "$worktree" ] || fail "Could not remove $worktree."
-echo KG:removed
-`.trim();
-
-/**
- * Argument is `worktree`. Counts what a removal would destroy. A forced removal follows a count of zero, so a git
- * that fails is an error here, and so is a folder git only reads as part of the repository around it.
- */
-const PENDING_SCRIPT = `
-worktree=$1
-cd "$worktree" 2>/dev/null || { printf 'KG:error:%s\\n' "The worktree $worktree is not on this host."; exit 3; }
-[ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ] || { printf 'KG:error:%s\\n' "$worktree is not a worktree git can read on this host."; exit 3; }
-changes=$(git status --porcelain 2>/dev/null) || { printf 'KG:error:%s\\n' "Git could not read $worktree on this host."; exit 3; }
+lock_repo
+if [ ! -e "$worktree" ] && [ ! -L "$worktree" ]; then
+  [ "$action" = remove ] || fail "The worktree $worktree is not on this host."
+  echo KG:removed; exit 0
+fi
+if ! check_owner; then
+  [ "$action" != head ] || fail "The worktree $worktree belongs to another task. It was left alone."
+  echo KG:foreign; exit 0
+fi
+if [ "$action" = remove ]; then
+  git worktree remove --force "$worktree" || fail "Could not remove $worktree."
+  echo KG:removed; exit 0
+fi
+cd "$worktree" 2>/dev/null || fail "The worktree $worktree is not on this host."
+echo "KG:branch:$(git symbolic-ref --short -q HEAD 2>/dev/null)"
+if [ "$action" = head ]; then
+  sha=$(git rev-parse --verify HEAD 2>/dev/null) || fail "Git could not read $worktree on this host."
+  echo "KG:sha:$sha"; exit 0
+fi
+changes=$(git status --porcelain 2>/dev/null) || fail "Git could not read $worktree on this host."
 if [ -z "$changes" ]; then count=0; else count=$(printf '%s\\n' "$changes" | wc -l | tr -d ' '); fi
 echo "KG:uncommitted:$count"
-echo "KG:branch:$(git symbolic-ref --short -q HEAD 2>/dev/null)"
 `.trim();
 
 export interface HostWorktreeDeps {
@@ -182,13 +233,15 @@ export class HostWorktrees implements RemoteWorktreeBackend {
   ): Promise<EnsureWorktreeResult> {
     if (!taskUsesWorktree(gitConfig.worktreesEnabled, storedWorktreeChoice(task.use_worktree))) return { skipped: true, reason: 'disabled' };
 
-    const localPath = taskWorktreePathFor(task, this.deps.shellFolder);
-    const hostPath = hostWorktreePathFor(localPath, this.deps.shellFolder, this.deps.hostRepoPath);
-    // A worktree the task already has is kept. Only the host can say it is there: a link that is down is an
-    // error here, never "absent", so a task is not given a second worktree for want of an answer.
+    const preferredPath = task.worktree_path || taskWorktreePathFor(task, this.deps.shellFolder);
+    const hostPath = hostWorktreePathFor(preferredPath, this.deps.shellFolder, this.deps.hostRepoPath);
+    const first = !task.worktree_path && !task.worktree_folder;
     if (task.worktree_path) {
       const [git] = await this.deps.pathPresence([`${hostPath}/.git`]);
-      if (git === 'present') return { skipped: true, reason: 'reused' };
+      if (git === 'present') {
+        await this.readOwnedHead(preferredPath, task);
+        return { skipped: true, reason: 'reused' };
+      }
     }
 
     options?.onProgress?.('creating-worktree');
@@ -198,14 +251,20 @@ export class HostWorktrees implements RemoteWorktreeBackend {
     assertSafeBranches([branchName, ...candidates]);
     const result = await this.deps.runCommand(runScriptRequest(
       CREATE_SCRIPT,
-      [this.deps.hostRepoPath, hostPath, branchName, explicit ? '1' : '0', ...candidates],
+      [this.deps.hostRepoPath, hostPath, branchName, task.id, first ? 'first' : 'pinned', explicit ? '1' : '0', ...candidates],
       this.deps.hostRepoPath,
       CREATE_TIMEOUT_MS,
     ));
     const output = readScriptOutput(result);
+    const preferred = taskWorktreeFolderFor(task);
+    const worktreeFolder = lineValue(output.lines, 'folder') || preferred;
+    if (worktreeFolder !== preferred && (!first || !/^\d+-\d+$/.test(worktreeFolder) || !worktreeFolder.startsWith(`${preferred}-`))) {
+      throw new Error('The host returned an unexpected worktree folder.');
+    }
+    const localPath = worktreeFolder === preferred ? preferredPath : taskWorktreePathFor({ ...task, worktree_folder: worktreeFolder }, this.deps.shellFolder);
     if (options?.signal?.aborted) {
-      // The task let go of this while git ran, so no row will name the worktree and nothing else removes it.
-      if (output.lines.includes('created')) await this.removeWorktree(localPath);
+      // Only roll back a checkout this call created, at the path the host actually chose.
+      if (output.lines.includes('created')) await this.removeWorktree(localPath, { owner: task });
       options.signal.throwIfAborted();
     }
     if (output.error) throw new RefusalError(`Could not make the worktree on the host: ${output.error}`);
@@ -216,31 +275,48 @@ export class HostWorktrees implements RemoteWorktreeBackend {
       if (reason === 'not-a-repo' || reason === 'nested-worktree' || reason === 'no-commits') return { skipped: true, reason };
       throw new Error(`The host's git answered with an unknown reason: ${reason}`);
     }
-    if (!output.lines.includes('created')) throw new Error('The host did not say the worktree was made, so it was not recorded.');
+    if (!output.lines.includes('created') && !output.lines.includes('kept')) {
+      throw new Error('The host did not say the worktree was made, so it was not recorded.');
+    }
 
-    // The stand-in, so the folder exists here as it does for a worktree on this computer.
+    // The stand-in follows the folder the host chose. recordWorktree pins it for future sessions.
     await fs.mkdir(localPath, { recursive: true });
     return {
       worktreePath: localPath,
       branchName: lineValue(output.lines, 'branch') || branchName,
-      worktreeFolder: taskWorktreeFolderFor(task),
+      worktreeFolder,
       baseBranch: lineValue(output.lines, 'base') || null,
       forkPointSha: lineValue(output.lines, 'sha') || null,
     };
   }
 
-  async pendingChanges(worktreePath: string): Promise<{ uncommittedFileCount: number; currentBranch: string | null }> {
+  private async existing(hostPath: string, owner: WorktreeOwner, action: 'head' | 'pending' | 'remove'): Promise<ScriptOutput> {
+    const args = [this.deps.hostRepoPath, hostPath, owner.branch_name ?? '', owner.id, action];
+    const result = await this.deps.runCommand(runScriptRequest(EXISTING_SCRIPT, args, this.deps.hostRepoPath, REMOVE_TIMEOUT_MS));
+    return readScriptOutput(result);
+  }
+
+  async readOwnedHead(worktreePath: string, owner: WorktreeOwner): Promise<{ branch: string | null; sha: string }> {
     const hostPath = hostWorktreePathFor(worktreePath, this.deps.shellFolder, this.deps.hostRepoPath);
-    const result = await this.deps.runCommand(runScriptRequest(PENDING_SCRIPT, [hostPath], this.deps.hostRepoPath, REMOVE_TIMEOUT_MS));
-    const output = readScriptOutput(result);
+    const output = await this.existing(hostPath, owner, 'head');
     if (output.error) throw new RefusalError(output.error);
+    const sha = lineValue(output.lines, 'sha');
+    if (!sha) throw new Error('The host did not confirm the worktree belongs to this task.');
+    return { branch: lineValue(output.lines, 'branch') || null, sha };
+  }
+
+  async pendingChanges(worktreePath: string, owner: WorktreeOwner): Promise<{ uncommittedFileCount: number; currentBranch: string | null }> {
+    const hostPath = hostWorktreePathFor(worktreePath, this.deps.shellFolder, this.deps.hostRepoPath);
+    const output = await this.existing(hostPath, owner, 'pending');
+    if (output.error) throw new RefusalError(output.error);
+    if (output.lines.includes('foreign')) return { uncommittedFileCount: 0, currentBranch: null };
     const uncommitted = lineValue(output.lines, 'uncommitted');
     // A count that cannot be read is an error, never zero: zero says the tree is clean (and `Number('')` is 0).
     if (!/^\d+$/.test(uncommitted)) throw new Error('The host did not say how many files are changed.');
     return { uncommittedFileCount: Number(uncommitted), currentBranch: lineValue(output.lines, 'branch') || null };
   }
 
-  async removeWorktree(worktreePath: string): Promise<boolean> {
+  async removeWorktree(worktreePath: string, options?: { owner?: WorktreeOwner }): Promise<boolean> {
     let hostPath: string;
     try {
       hostPath = hostWorktreePathFor(worktreePath, this.deps.shellFolder, this.deps.hostRepoPath);
@@ -251,10 +327,11 @@ export class HostWorktrees implements RemoteWorktreeBackend {
       this.deps.log?.(`[WORKTREE] ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
+    if (!options?.owner?.id) return false;
     try {
-      const result = await this.deps.runCommand(runScriptRequest(REMOVE_SCRIPT, [this.deps.hostRepoPath, hostPath], this.deps.hostRepoPath, REMOVE_TIMEOUT_MS));
-      const output = readScriptOutput(result);
-      if (output.error || !output.lines.includes('removed')) {
+      const output = await this.existing(hostPath, options.owner, 'remove');
+      // A confirmed mismatch retires this installation's stand-in and path without retrying.
+      if (output.error || !(output.lines.includes('removed') || output.lines.includes('foreign'))) {
         this.deps.log?.(`[WORKTREE] could not remove ${hostPath} on the host: ${output.error ?? 'the host did not confirm it'}`);
         return false;
       }

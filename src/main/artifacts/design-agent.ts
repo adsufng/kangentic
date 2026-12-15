@@ -469,6 +469,7 @@ async function launchDesignAgent(
   const cwd = task.worktree_path ?? projectRoot;
   const spawnCli = await resolveSpawnCli({
     projectPath: project.path,
+    task,
     cwd,
     adapter,
     cliPathOverride: config.agent.cliPaths[agentName] ?? null,

@@ -608,6 +608,7 @@ export async function retryFailedDoneCleanups(
       try {
         removed = await worktreeManager.withLock(
           async () => {
+            if (worktreeManager.isRemote) return worktreeManager.removeWorktree(current.worktree_path!, { owner: current });
             const movedAside = await worktreeManager.moveWorktreeAside(current.worktree_path!, { timeoutMs: 3000 });
             if (movedAside) return true;
             return worktreeManager.removeWorktree(current.worktree_path!, {

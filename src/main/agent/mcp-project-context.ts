@@ -293,10 +293,11 @@ export function buildCommandContextForProject(
         const worktreeManager = new WorktreeManager(projectPath);
         await worktreeManager.withLock(async () => {
           const removed = await worktreeManager.removeWorktree(worktreePath, {
+            ...(worktreeManager.isRemote && { owner: task }),
             caller: 'mcp_delete',
             reapLeftRunning: reapVerdict.tasksLeftRunningInWorktree.has(task.id),
           });
-          if (removed && task.branch_name) {
+          if (removed && !worktreeManager.isRemote && task.branch_name) {
             const config = ipcContext.configManager.getEffectiveConfig(projectPath);
             if (config.git.autoCleanup) {
               try { await worktreeManager.pruneWorktrees(); } catch { /* best effort */ }

@@ -23,7 +23,12 @@ export interface RemoteWorktreeTask {
   use_worktree?: number | null;
 }
 
+/** The task number is local to an installation. Only the task id identifies a checkout on a shared host. */
+export type WorktreeOwner = Pick<RemoteWorktreeTask, 'id' | 'branch_name'>;
+
 export interface RemoteWorktreeBackend {
+  /** Read only this task's checkout, including when startup bypasses creation. */
+  readOwnedHead(worktreePath: string, owner: WorktreeOwner): Promise<{ branch: string | null; sha: string | null }>;
   /** Make a task's worktree on the host, or say why none is made, or that it already has one. */
   ensureWorktree(
     task: RemoteWorktreeTask,
@@ -34,13 +39,13 @@ export interface RemoteWorktreeBackend {
    * Remove a worktree from the host and this computer's stand-in for it. False when the host could not
    * be asked or git refused: the caller leaves the task's worktree path set and tries again later.
    */
-  removeWorktree(worktreePath: string, options?: { timeoutMs?: number; removalProfile?: WorktreeRemovalProfile }): Promise<boolean>;
+  removeWorktree(worktreePath: string, options?: { owner?: WorktreeOwner; timeoutMs?: number; removalProfile?: WorktreeRemovalProfile }): Promise<boolean>;
   /**
    * What a worktree holds that a removal would destroy: its uncommitted files, as the host's git counts
    * them, and the branch it is on. Rejects when the host cannot answer, so a caller can take the safe
    * default (assume there are changes) instead of reading silence as a clean tree.
    */
-  pendingChanges(worktreePath: string): Promise<{ uncommittedFileCount: number; currentBranch: string | null }>;
+  pendingChanges(worktreePath: string, owner: WorktreeOwner): Promise<{ uncommittedFileCount: number; currentBranch: string | null }>;
 }
 
 /** The backend for a project's folder on this computer, or null when the project is not on a host. */

@@ -112,6 +112,7 @@ async function withUnusableFolderRefusal<Result>(folders: ReadFolders, read: () 
  * commits on no remote count; `prNumber` / `prState` let the count detect a squash-merge.
  */
 export interface ProbeOptions {
+  owner?: GitPendingChangesInput['owner'];
   autoCleanup?: boolean;
   prNumber?: number | null;
   prState?: PRState | null;
@@ -154,7 +155,8 @@ export async function probePendingChanges(checkPath: string, opts?: ProbeOptions
   const hostBackend = remoteWorktreeBackendForWorktree(checkPath);
   if (hostBackend) {
     try {
-      const { uncommittedFileCount, currentBranch } = await hostBackend.pendingChanges(checkPath);
+      if (!opts?.owner) throw new RefusalError('The task that owns this worktree is unknown.');
+      const { uncommittedFileCount, currentBranch } = await hostBackend.pendingChanges(checkPath, opts.owner);
       return { hasPendingChanges: uncommittedFileCount > 0, uncommittedFileCount, unpushedCommitCount: 0, currentBranch };
     } catch {
       // report-ok: a host that cannot answer reads as changes present, so the move asks the
@@ -465,6 +467,7 @@ export function registerGitDiffHandlers(context: IpcContext): void {
 
   ipcMain.handle(IPC.GIT_CHECK_PENDING_CHANGES, (_, input: GitPendingChangesInput): Promise<GitPendingChangesResult> => {
     return probePendingChanges(input.checkPath, {
+      owner: input.owner,
       autoCleanup: input.autoCleanup,
       prNumber: input.prNumber,
       prState: input.prState,

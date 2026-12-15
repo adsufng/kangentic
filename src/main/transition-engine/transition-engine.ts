@@ -996,7 +996,7 @@ export class TransitionEngine {
     // Where the CLI runs (a WSL distro, for a CLI installed in one), resolved
     // once for this spawn. A distro CLI runs in that distro's shell, whatever
     // the Terminal setting says.
-    const spawnCli = await resolveSpawnCli({ projectPath: appConfig.projectPath, cwd, adapter, cliPathOverride });
+    const spawnCli = await resolveSpawnCli({ projectPath: appConfig.projectPath, cwd, adapter, cliPathOverride, task });
     if (!spawnCli) throw new AgentCliNotFoundError(agentName, adapter.displayName);
     const { remoteLaunch, cliTarget } = spawnCli;
     const detectedCliPath = spawnCli.cliPath;

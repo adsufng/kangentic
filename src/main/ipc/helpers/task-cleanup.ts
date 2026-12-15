@@ -7,6 +7,7 @@ import { NOTHING_LEFT_RUNNING, reapVerdictOf, type ReapVerdict } from './reap-ve
 import { waitForWorktreeCreation } from '../../git/worktree-creation-registry';
 import { scheduleRemovedWorktreeDeletion } from '../../git/removed-worktrees';
 import { readWorktreeHead } from '../../git/worktree-head';
+import { remoteWorktreeBackendForWorktree, type WorktreeOwner } from '../../git/remote-worktree';
 import { waitForChurnRead } from '../handlers/git-stats-capture';
 import { getOpenProjectDb, getProjectDb } from '../../db/database';
 import { agentRegistry } from '../../agent/agent-registry';
@@ -740,7 +741,7 @@ export async function cleanupTaskResources(
     // the commit is the one anchor that survives a reset, and a task whose PR
     // was not linked yet when the reset ran (resolver down) can otherwise never
     // link it again.
-    const { sha: capturedSha } = await readWorktreeHead(task.worktree_path);
+    const { sha: capturedSha } = await readTaskWorktreeHead(task.worktree_path, task);
     try {
       const worktreeManager = new WorktreeManager(resolvedProjectPath);
       // Reap orphans + clear node_modules BEFORE taking the git lock so the slow
@@ -750,10 +751,11 @@ export async function cleanupTaskResources(
       await worktreeManager.withLock(async () => {
         removed = await worktreeManager.removeWorktree(task.worktree_path!, {
           removalProfile: 'moderate',
+          ...(worktreeManager.isRemote && { owner: task }),
           caller: 'cleanup',
           reapLeftRunning: reapVerdict.tasksLeftRunningInWorktree.has(task.id),
         });
-        if (removed && task.branch_name) {
+        if (removed && !worktreeManager.isRemote && task.branch_name) {
           const config = context.configManager.getEffectiveConfig(resolvedProjectPath);
           if (config.git.autoCleanup) {
             // Prune stale worktree metadata so git allows branch deletion
@@ -793,6 +795,18 @@ export async function cleanupTaskResources(
         ...(capturedSha ? { head_sha: capturedSha } : {}),
       });
     }
+  }
+}
+
+/** A foreign checkout's branch and tip must never become this task's restore target. */
+async function readTaskWorktreeHead(worktreePath: string, task: WorktreeOwner) {
+  const host = remoteWorktreeBackendForWorktree(worktreePath);
+  if (!host) return readWorktreeHead(worktreePath);
+  try {
+    return await host.readOwnedHead(worktreePath, task);
+  } catch {
+    // report-ok: cleanup checks ownership again and keeps the path for retry on a host failure.
+    return { branch: null, sha: null };
   }
 }
 
@@ -851,7 +865,7 @@ export async function deleteTaskWorktree(
   // survives the Done transition (PR resolution can match by commit after a
   // rename), and the live branch name corrects a stale stored slug so both the
   // Done dialog and the eventual restore name the branch the work lives on.
-  const { branch: capturedBranch, sha: capturedSha } = await readWorktreeHead(task.worktree_path);
+  const { branch: capturedBranch, sha: capturedSha } = await readTaskWorktreeHead(task.worktree_path, task);
   if (capturedBranch && capturedBranch !== task.branch_name && tasks.getById(task.id)) {
     tasks.update({ id: task.id, branch_name: capturedBranch });
   }
@@ -873,12 +887,15 @@ export async function deleteTaskWorktree(
     // BACKGROUND: nothing user-visible gates on the removal finishing (the
     // board mutation + archive already happened); a batch Done-move must not
     // park a fresh agent spawn behind its removals.
-    copyAwaitsDeleter = await worktreeManager.withLock(
-      () => worktreeManager.moveWorktreeAside(task.worktree_path!),
+    const onHost = worktreeManager.isRemote;
+    removed = await worktreeManager.withLock(
+      () => onHost
+        ? worktreeManager.removeWorktree(task.worktree_path!, { owner: task })
+        : worktreeManager.moveWorktreeAside(task.worktree_path!),
       { label: `remove-worktree:${task.id.slice(0, 8)}`, priority: GitQueuePriority.BACKGROUND },
     );
-    removed = copyAwaitsDeleter;
-    if (!copyAwaitsDeleter) {
+    copyAwaitsDeleter = removed && !onHost;
+    if (!removed && !onHost) {
       // The rename failed (something holds the directory) or was refused.
       // Remove in place, as before the move existed, so the retry net below
       // and at the next project open still applies.

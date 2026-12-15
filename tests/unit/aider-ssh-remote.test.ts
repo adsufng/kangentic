@@ -107,7 +107,7 @@ describe('an Aider on a remote host', () => {
       pathPresence: async () => [],
     });
 
-    await expect(worktrees.removeWorktree(standIn)).resolves.toBe(true);
+    await expect(worktrees.removeWorktree(standIn, { owner: { id: 'task-7' } })).resolves.toBe(true);
 
     expect(fs.existsSync(standIn)).toBe(false);
   });

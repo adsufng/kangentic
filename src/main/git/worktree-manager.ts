@@ -26,7 +26,7 @@ import {
 } from './rm-with-retry';
 import { runGitWithTimeout as runGitWithTimeoutShared } from './git-spawn';
 import { gitAt, type GitClient } from './git-client';
-import { remoteWorktreeBackendFor, type RemoteWorktreeBackend } from './remote-worktree';
+import { remoteWorktreeBackendFor, type RemoteWorktreeBackend, type WorktreeOwner } from './remote-worktree';
 import { runInitScript, INIT_SCRIPT_TIMEOUT_MS } from './run-init-script';
 import {
   reapProcessesForWorktree,
@@ -232,6 +232,8 @@ export type DoneRetryCaller = Extract<WorktreeRemovalCaller, `done_retry_${strin
 
 /** What every removal takes. */
 export interface WorktreeRemovalOptions {
+  /** A host must verify this task before touching a shared worktree path. */
+  owner?: WorktreeOwner;
   timeoutMs?: number;
   removalProfile?: WorktreeRemovalProfile;
   /**
@@ -944,6 +946,10 @@ export class WorktreeManager {
   private git: GitClient;
   /** Set for a project on an SSH host: its repository is on the host, so its worktrees are made and removed there. */
   private readonly remote: RemoteWorktreeBackend | null;
+
+  get isRemote(): boolean {
+    return this.remote !== null;
+  }
 
   /** `git` is for tests; the default runs each git command in the pty host (`git-client.ts`). */
   constructor(private projectPath: string, git?: GitClient) {
@@ -1955,7 +1961,7 @@ export class WorktreeManager {
    * with nothing changed: the caller then removes the worktree in place, as
    * before this existed.
    */
-  async moveWorktreeAside(worktreePath: string, options?: { timeoutMs?: number; ownCreation?: boolean }): Promise<boolean> {
+  async moveWorktreeAside(worktreePath: string, options?: Pick<WorktreeRemovalOptions, 'timeoutMs' | 'ownCreation' | 'owner'>): Promise<boolean> {
     // A worktree on a host is removed there. Its files are not here to hand to the batched deleter, so the
     // caller schedules no deletion for it (it reads the true this returns as a copy awaiting the deleter,
     // which finds nothing in `removed-worktrees/` for a remote project and has nothing to do).

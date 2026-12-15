@@ -15,6 +15,7 @@
 
 import * as path from 'node:path';
 import type { AgentAdapter } from '../agent/agent-adapter';
+import { remoteWorktreeBackendForWorktree, type WorktreeOwner } from '../git/remote-worktree';
 import { cliPathForTarget, isUnderLocalRoot, localPathToHost, resolveCliTarget, type CliTarget, type SshCliPlace } from '../agent/shared/cli-target';
 import type { ProjectRemote, SpawnRemote } from '../../shared/types';
 import { UserConfigurationError } from '../../shared/error-reporting/user-configuration-error';
@@ -116,11 +117,16 @@ export async function resolveSpawnCli(input: {
   cwd: string;
   adapter: Pick<AgentAdapter, 'name' | 'displayName' | 'remoteCliName' | 'detect' | 'supportsWslCli'>;
   cliPathOverride: string | null;
+  task?: WorktreeOwner;
   /** The caller knows this project is registered on a host. */
   requireRemote?: boolean;
 }): Promise<SpawnCli | null> {
   const remoteLaunch = await resolveRemoteLaunch({ projectPath: input.projectPath, cwd: input.cwd, adapter: input.adapter });
-  if (remoteLaunch) return { cliPath: remoteLaunch.place.linuxCliPath, cliTarget: remoteLaunch.place, remoteLaunch, version: null };
+  if (remoteLaunch) {
+    // A startup resume can reach this point without going through ensureWorktree.
+    if (input.task) await remoteWorktreeBackendForWorktree(input.cwd)?.readOwnedHead(input.cwd, input.task);
+    return { cliPath: remoteLaunch.place.linuxCliPath, cliTarget: remoteLaunch.place, remoteLaunch, version: null };
+  }
   if (input.requireRemote) throw new RefusalError('The project host is not available. Reconnect it and try again.');
   const detection = await input.adapter.detect(input.cliPathOverride);
   if (!detection.found || !detection.path) return null;

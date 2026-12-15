@@ -61,6 +61,7 @@ import { setRemoteGitResolver, type RemoteGitRunner } from '../../src/main/git/r
 describe('probePendingChanges for a worktree on an SSH host', () => {
   const projectPath = process.platform === 'win32' ? 'C:\\Users\\dev\\remote-project' : '/home/dev/remote-project';
   const hostWorktree = path.join(projectPath, '.kangentic', 'worktrees', '7');
+  const owner = { id: 'task-7', branch_name: 'feat/original' };
   const pendingChanges = vi.fn<RemoteWorktreeBackend['pendingChanges']>();
 
   beforeEach(() => {
@@ -77,9 +78,9 @@ describe('probePendingChanges for a worktree on an SSH host', () => {
   it('reports the host git count and branch, and runs no local git', async () => {
     pendingChanges.mockResolvedValue({ uncommittedFileCount: 3, currentBranch: 'feat/on-host' });
 
-    const result = await probePendingChanges(hostWorktree);
+    const result = await probePendingChanges(hostWorktree, { owner });
 
-    expect(pendingChanges).toHaveBeenCalledWith(hostWorktree);
+    expect(pendingChanges).toHaveBeenCalledWith(hostWorktree, owner);
     expect(result).toEqual({ hasPendingChanges: true, uncommittedFileCount: 3, unpushedCommitCount: 0, currentBranch: 'feat/on-host' });
     expect(mockGit.status).not.toHaveBeenCalled();
     expect(mockReadWorktreeHead).not.toHaveBeenCalled();
@@ -88,7 +89,7 @@ describe('probePendingChanges for a worktree on an SSH host', () => {
   it('reports no pending changes when the host counts zero', async () => {
     pendingChanges.mockResolvedValue({ uncommittedFileCount: 0, currentBranch: 'feat/on-host' });
 
-    const result = await probePendingChanges(hostWorktree);
+    const result = await probePendingChanges(hostWorktree, { owner });
 
     expect(result.hasPendingChanges).toBe(false);
     expect(result.uncommittedFileCount).toBe(0);
@@ -97,7 +98,7 @@ describe('probePendingChanges for a worktree on an SSH host', () => {
   it('assumes there are changes when the host cannot answer, so a Done move never force-removes it', async () => {
     pendingChanges.mockRejectedValue(new Error('host unreachable'));
 
-    const result = await probePendingChanges(hostWorktree);
+    const result = await probePendingChanges(hostWorktree, { owner });
 
     expect(result).toEqual({ hasPendingChanges: true, uncommittedFileCount: 0, unpushedCommitCount: 0, currentBranch: null });
     expect(mockGit.status).not.toHaveBeenCalled();

@@ -94,7 +94,12 @@ function startProbe(
   context: IpcContext,
   projectPath: string,
 ): Promise<GitPendingChangesResult> | null {
-  if (task.worktree_path) return probePendingChanges(task.worktree_path, probeOptions(task, teardown, context, projectPath));
+  if (task.worktree_path) {
+    return probePendingChanges(task.worktree_path, {
+      ...probeOptions(task, teardown, context, projectPath),
+      owner: { id: task.id, branch_name: task.branch_name },
+    });
+  }
   // Done keeps the branch, so only To Do can lose one.
   if (teardown.kind !== 'todo' || !task.branch_name) return null;
   const baseBranch = task.resolved_base_branch || task.base_branch || resolveProjectDefaultBaseBranch(context, projectPath);

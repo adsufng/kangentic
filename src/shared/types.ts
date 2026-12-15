@@ -4198,6 +4198,8 @@ export interface GitDiffFileEntry {
 export interface GitPendingChangesInput {
   /** Path to check - worktree path or project path */
   checkPath: string;
+  /** The host checks this task id, or the branch for a checkout made before task markers. */
+  owner?: Pick<Task, 'id' | 'branch_name'>;
   /**
    * Whether commits on no remote count (the project's git autoCleanup). A Done
    * move keeps the branch, so with it off they do not ask. A move to To Do can

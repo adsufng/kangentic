@@ -387,7 +387,10 @@ export const createTaskSlice: StateCreator<BoardStore, [], [], TaskSlice> = (set
         const checkPath = prevTask.worktree_path || useProjectStore.getState().currentProject?.path;
         if (checkPath) {
           try {
-            const result = await window.electronAPI.git.checkPendingChanges({ checkPath });
+            const result = await window.electronAPI.git.checkPendingChanges({
+              checkPath,
+              owner: { id: prevTask.id, branch_name: prevTask.branch_name },
+            });
             if (result.hasPendingChanges) {
               // Enqueued, not assigned: a second move needing confirmation used
               // to overwrite this one, and THIS move has already returned ok

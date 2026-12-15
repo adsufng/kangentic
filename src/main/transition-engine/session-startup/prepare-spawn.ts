@@ -258,7 +258,7 @@ async function prepareSpawnWithPull(hostFilePull: HostFilePull, input: {
   // The CLI and where it runs, decided as the board path decides it (`resolveSpawnCli`): a remote
   // project's is the host's own (#913), never detected here; a distro CLI runs in that distro's shell,
   // whatever the Terminal setting says.
-  const spawnCli = await resolveSpawnCli({ projectPath, cwd, adapter, cliPathOverride });
+  const spawnCli = await resolveSpawnCli({ projectPath, cwd, adapter, cliPathOverride, task });
   if (!spawnCli) {
     trackEvent('spawn_failed', { agent, reason: 'cli_not_found' });
     return { ok: false, reason: 'cli-not-found' };
